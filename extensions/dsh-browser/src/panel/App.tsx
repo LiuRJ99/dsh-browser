@@ -218,6 +218,29 @@ async function discoverWithFallback(
   throw lastCause ?? new PanelRpcError('model-discovery-failed', 'model discovery failed', {})
 }
 
+const PROJECT_URL = 'https://github.com/LiuRJ99/dsh-browser'
+
+const WHALE_DANCES = ['spin', 'hop', 'sway', 'wiggle'] as const
+
+/** Empty-state mascot: hovering or clicking it plays a random dance. */
+function DancingWhale(): React.JSX.Element {
+  const [dance, setDance] = useState<string | null>(null)
+  const lastDance = useRef<string | null>(null)
+  const start = (): void => {
+    if (dance !== null) return
+    const choices = WHALE_DANCES.filter((name) => name !== lastDance.current)
+    const next = choices[Math.floor(Math.random() * choices.length)]
+    lastDance.current = next
+    setDance(next)
+  }
+  return (
+    <span className="empty-logo" onMouseEnter={start} onClick={start}>
+      <img src={whaleUrl} alt="" className={dance === null ? undefined : `dance-${dance}`}
+        onAnimationEnd={() => setDance(null)} />
+    </span>
+  )
+}
+
 function SettingsIcon(): React.JSX.Element {
   return (
     <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -1925,9 +1948,13 @@ export function App(): React.JSX.Element {
       )}
       <div className="messages-pane">
       <div className="messages" ref={scrollRef} onScroll={syncScrollBottom}>
-        {rows.length === 0 && !working && (
+        {rows.length === 0 && !working && (<>
+          <div className="star-banner">
+            <span>{copy.app.starBanner}</span>
+            <a href={PROJECT_URL} target="_blank" rel="noreferrer noopener">{copy.app.starBannerAction}</a>
+          </div>
           <div className="empty">
-            <span className="empty-logo"><img src={whaleUrl} alt="" /></span>
+            <DancingWhale />
             <div>
               <h1>{copy.app.emptyTitle}</h1>
               <p>{copy.app.emptyDescription}</p>
@@ -1937,7 +1964,7 @@ export function App(): React.JSX.Element {
               {copy.app.overviewPage}
             </button>
           </div>
-        )}
+        </>)}
         {rows.map((row) => (
           <div key={row.seq} className={`row ${row.kind}`}>
             {row.kind === 'assistant' && <span className="assistant-avatar"><img src={whaleUrl} alt={copy.app.assistant} /></span>}

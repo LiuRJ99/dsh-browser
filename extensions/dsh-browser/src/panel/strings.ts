@@ -154,6 +154,8 @@ export interface PanelCopy {
     copyError: string
   }
   app: {
+    starBanner: string
+    starBannerAction: string
     openSettings: string
     settings: string
     openSessions: string
@@ -378,6 +380,8 @@ const EN: PanelCopy = {
     copyError: 'Could not copy the command. Run the installer from the original installation source instead.',
   },
   app: {
+    starBanner: 'Find it useful?',
+    starBannerAction: 'Star it on GitHub →',
     openSettings: 'Open settings',
     settings: 'Settings',
     openSessions: 'Session history',
@@ -602,6 +606,8 @@ const ZH: PanelCopy = {
     copyError: '无法复制命令，请回到原安装来源重新运行安装脚本。',
   },
   app: {
+    starBanner: '觉得好用？',
+    starBannerAction: '去 GitHub 点个 Star →',
     openSettings: '打开设置',
     settings: '设置',
     openSessions: '历史会话',
