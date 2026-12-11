@@ -115,6 +115,14 @@ textarea:focus-visible {
   background: rgba(255, 255, 255, 0.92);
 }
 
+/* Standalone mode hides the session/new-chat buttons; collapse the empty
+   middle grid column so the status and settings button do not look stranded.
+   DSH keeps the original three-column layout. */
+.topbar.standalone {
+  grid-template-columns: minmax(70px, 1fr) auto;
+  gap: 12px;
+}
+
 .tab-affinity {
   position: relative;
   flex: 0 0 auto;

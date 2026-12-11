@@ -67,7 +67,7 @@ function mockChrome() {
     },
     storage: {
       local: {
-        get: vi.fn(async () => ({})),
+        get: vi.fn(async () => ({ dshSettings: { autoConnect: false } })),
         set: vi.fn(async () => {}),
       },
       session: {

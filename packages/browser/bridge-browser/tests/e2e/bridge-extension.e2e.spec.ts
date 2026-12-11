@@ -251,7 +251,7 @@ describe('extension ↔ bridge e2e', () => {
     expect(new URL(sw.url()).host.length).toBeGreaterThan(0)
 
     const manifest = await sw.evaluate(() => chrome.runtime.getManifest().name)
-    expect(manifest).toBe('dsh 浏览器助手')
+    expect(manifest).toBe('Agent 浏览器助手')
 
     // Clicking the toolbar icon must open the side panel automatically.
     const behavior = await sw.evaluate(() => chrome.sidePanel.getPanelBehavior())

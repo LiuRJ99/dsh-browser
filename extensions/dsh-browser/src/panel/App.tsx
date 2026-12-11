@@ -14,8 +14,19 @@ import type { ServerFrame } from '@yuxianglin/dsh-bridge-browser/src/protocol.ts
 import type { BridgeState } from '../background/bridge.ts'
 import type { AffinityTab, TabAffinityDecision, TabAffinityState } from '../background/tab-affinity.ts'
 import { connectPanel, PanelRpcError, type PanelApi, type PanelSettings } from './api.ts'
+import {
+  bridgeHostMode,
+  bridgeHostSelection,
+  type BridgeHostMode,
+} from './bridge-host.ts'
+import {
+  gatewayEnabled,
+  isHostUnavailable,
+  noteGatewayUnavailable,
+  shouldInitializeSession,
+} from './standalone-mode.ts'
 import { renderMarkdown } from './markdown.ts'
-import whaleUrl from '../../assets/icons/deepseek-256.png'
+import agentUrl from '../../assets/icons/agent-256.png'
 import type { ApprovalDecision, ApprovalRequest } from '../security/approval.ts'
 import { getUiLocale } from '../i18n.ts'
 import { PANEL_COPY, type PanelCopy } from './strings.ts'
@@ -29,7 +40,8 @@ import {
   removePendingQuestion,
   upsertPendingQuestion,
 } from './pending-questions.ts'
-import { normalizeTrustedOrigin, normalizeTrustedOrigins } from '../security/trusted-origins.ts'
+import { normalizeTrustedOrigin } from '../security/trusted-origins.ts'
+import { readSettingsFromStorage, shouldApplySeededSettings } from './settings-seed.ts'
 import type { PageSelection } from '../selection.ts'
 import {
   selectionPromptText,
@@ -560,7 +572,21 @@ export function App(): React.JSX.Element {
   const [api] = useState<PanelApi>(() => connectPanel())
   const [state, setState] = useState<BridgeState>('stopped')
   const [caps, setCaps] = useState<BridgeCaps | null>(null)
+  /** Set once an old host answers a session RPC with host-unavailable. */
+  const [gatewayUnavailable, setGatewayUnavailable] = useState(false)
   const [settings, setSettings] = useState<PanelSettings | null>(null)
+  const settingsRef = useRef<PanelSettings | null>(null)
+  const [settingsError, setSettingsError] = useState<string | null>(null)
+  /** True while the settings page is loading its persisted snapshot. */
+  const [settingsLoading, setSettingsLoading] = useState(false)
+  /** Mirrors showSettings for async seed completion checks. */
+  const showSettingsRef = useRef(false)
+  /** Invalidates an older seed read when the page is reopened. */
+  const settingsSeedRevisionRef = useRef(0)
+  /** True once the user edits the settings draft before a seed completes. */
+  const settingsDirtyRef = useRef(false)
+  /** Protects relay drafts from a slow relay-profile reload. */
+  const relayEditRevisionRef = useRef(0)
   const [rows, setRows] = useState<Row[]>([])
   const [draft, setDraft] = useState<ComposerDraft<DraftImage>>(() => emptyComposerDraft())
   const input = draft.text
@@ -572,6 +598,7 @@ export function App(): React.JSX.Element {
   const [working, setWorking] = useState(false)
   const [stopping, setStopping] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [bridgeHost, setBridgeHost] = useState<BridgeHostMode>('dsh')
   const [uiScale, setUiScale] = useState(1)
   const uiScaleRef = useRef(1)
   const uiScaleChosenRef = useRef(false)
@@ -643,6 +670,8 @@ export function App(): React.JSX.Element {
     sessionChanging,
     sessionRef.current,
   )
+  const gatewayAvailable = gatewayEnabled(caps)
+  const standaloneMode = !gatewayAvailable || gatewayUnavailable
 
   function replaceQuestions(next: PendingQuestion[]): void {
     questionsRef.current = next
@@ -702,24 +731,66 @@ export function App(): React.JSX.Element {
     saveUiScale(next)
   }
 
-  // Settings: seed from storage, then let the panel own the form.
+  /** Apply one persisted snapshot to both the form and the host selector. */
+  function applySeededSettings(seeded: PanelSettings): void {
+    settingsRef.current = seeded
+    setSettings(seeded)
+    setBridgeHost(bridgeHostMode(seeded.bridgeUrl))
+  }
+
+  // Initial panel load: read the persisted settings once.
   useEffect(() => {
-    void chrome.storage.local.get('dshSettings').then((stored) => {
-      const raw = stored.dshSettings as Partial<PanelSettings> | undefined
-      setSettings({
-        bridgeUrl: raw?.bridgeUrl ?? '',
-        token: raw?.token ?? '',
-        sharePageContent: raw?.sharePageContent ?? 'auto',
-        trustedActionOrigins: normalizeTrustedOrigins(
-          raw?.trustedActionOrigins,
-          raw?.trustedActionOriginsVersion === 1,
-        ),
-        approvalNotifications: raw?.approvalNotifications ?? true,
-        autoResumeSession: raw?.autoResumeSession ?? true,
-        autoFollowActiveTab: raw?.autoFollowActiveTab ?? false,
-      })
+    const revision = ++settingsSeedRevisionRef.current
+    void readSettingsFromStorage().then((seeded) => {
+      if (revision !== settingsSeedRevisionRef.current) return
+      applySeededSettings(seeded)
+    }).catch((cause: unknown) => {
+      if (revision !== settingsSeedRevisionRef.current) return
+      setError(cause instanceof Error ? cause.message : String(cause))
     })
   }, [])
+
+  /**
+   * Re-read the saved settings every time the page opens. The page is shown
+   * immediately; a completed read replaces the draft only when the page is
+   * still open, no newer open happened, and the user has not edited yet.
+   */
+  async function openSettings(): Promise<void> {
+    const revision = ++settingsSeedRevisionRef.current
+    settingsDirtyRef.current = false
+    setSettingsError(null)
+    setSettingsLoading(true)
+    setRelayLoaded(false)
+    showSettingsRef.current = true
+    setShowSettings(true)
+    try {
+      const seeded = await readSettingsFromStorage()
+      if (!shouldApplySeededSettings({
+        open: showSettingsRef.current,
+        revision,
+        currentRevision: settingsSeedRevisionRef.current,
+        dirty: settingsDirtyRef.current,
+      })) return
+      applySeededSettings(seeded)
+    } catch (cause: unknown) {
+      if (!showSettingsRef.current || revision !== settingsSeedRevisionRef.current) return
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      setSettingsError(`${copy.settings.loadSettingsFailed} ${detail}`)
+    } finally {
+      if (revision === settingsSeedRevisionRef.current) setSettingsLoading(false)
+    }
+  }
+
+  function closeSettings(): void {
+    showSettingsRef.current = false
+    settingsSeedRevisionRef.current += 1
+    setSettingsLoading(false)
+    setShowSettings(false)
+  }
+
+  useEffect(() => {
+    settingsRef.current = settings
+  }, [settings])
 
   // 每次连接重启（设置变更/断线重连）都新建会话。状态消息逐条监听：
   // React 会把 stopped/connecting 等瞬时状态合并进同一帧渲染，依赖渲染
@@ -751,6 +822,7 @@ export function App(): React.JSX.Element {
         setShowSessionPicker(false)
         stoppingRef.current = false
         clearQuestions()
+        setGatewayUnavailable(false)
         setSessionEpoch((epoch) => epoch + 1)
       }
     })
@@ -781,10 +853,22 @@ export function App(): React.JSX.Element {
   }, [api])
 
   useEffect(() => {
-    if (state === 'connected' && settings !== null && resumeHint.ready && sessionRef.current === null) {
-      void initializeSession()
-    }
-  }, [state, sessionEpoch, settings, resumeHint])
+    if (!shouldInitializeSession({
+      connected: state === 'connected',
+      settingsReady: settings !== null,
+      resumeHintReady: resumeHint.ready,
+      hasSession: sessionRef.current !== null,
+      initializing: sessionInitializationRef.current,
+      standalone: standaloneMode,
+    })) return
+    void initializeSession()
+  }, [state, sessionEpoch, settings, resumeHint, standaloneMode])
+
+  // A standalone host has no DSH session layer. Clear any host-unavailable
+  // banner left by an old-host fallback and keep the notice in its place.
+  useEffect(() => {
+    if (standaloneMode) setError(null)
+  }, [standaloneMode])
 
   const queuedApproval = approvalQueue[0]
   useEffect(() => {
@@ -1000,6 +1084,7 @@ export function App(): React.JSX.Element {
     try {
       applyHistory(id, await readHistory(id))
     } catch (cause) {
+      if (noteStandaloneFallback(cause)) return
       if (sessionRef.current === id) setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
@@ -1027,6 +1112,18 @@ export function App(): React.JSX.Element {
     return resumableSessions(listed.items ?? []).filter((entry) => !archived.has(entry.sessionId))
   }
 
+  /**
+   * Old hosts without a `gateway` cap answer the first session RPC with
+   * host-unavailable. Enter standalone mode once and stop retrying; the
+   * state update is idempotent, so later failures cannot flip it again.
+   */
+  function noteStandaloneFallback(cause: unknown): boolean {
+    if (!isHostUnavailable(cause)) return false
+    setGatewayUnavailable((current) => noteGatewayUnavailable(current, cause))
+    setError(null)
+    return true
+  }
+
   /** Restore the last browser conversation, then the latest durable one, before creating a chat. */
   async function initializeSession(): Promise<void> {
     if (sessionInitializationRef.current || sessionChangingRef.current || sessionRef.current !== null) return
@@ -1037,7 +1134,8 @@ export function App(): React.JSX.Element {
         let entries: SessionPickerEntry[] = []
         try {
           entries = await loadVisibleSessions()
-        } catch {
+        } catch (cause) {
+          if (noteStandaloneFallback(cause)) return
           // The direct resume hint may still identify a live provisional session.
         }
         const hinted = resumeHint.sessionId
@@ -1056,13 +1154,15 @@ export function App(): React.JSX.Element {
             setSessionTitle(entry === undefined ? null : projectedSessionTitle(entry) ?? sessionDisplayTitle(entry))
             applyHistory(id, history)
             return
-          } catch {
+          } catch (cause) {
+            if (noteStandaloneFallback(cause)) return
             // Stale hints are expected after a bridge restart; try the next durable session.
           }
         }
       }
       await createSession(transition)
     } catch (cause) {
+      if (noteStandaloneFallback(cause)) return
       if (sessionTransitionRef.current === transition) {
         setError(cause instanceof Error ? cause.message : String(cause))
       }
@@ -1074,6 +1174,7 @@ export function App(): React.JSX.Element {
 
   /** 打开历史会话选择器：拉取持久化会话列表（已过滤空白会话），供恢复。 */
   async function openSessionPicker(): Promise<void> {
+    if (standaloneMode) return
     if (showSessionPicker) {
       setShowSessionPicker(false)
       return
@@ -1088,6 +1189,7 @@ export function App(): React.JSX.Element {
       if (currentTitle !== undefined) setSessionTitle(currentTitle)
       setSessionList(items)
     } catch (cause) {
+      if (noteStandaloneFallback(cause)) return
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setLoadingSessions(false)
@@ -1096,7 +1198,7 @@ export function App(): React.JSX.Element {
 
   /** 恢复历史会话：切换当前 session 并加载其历史。 */
   async function resumeSession(entry: SessionPickerEntry): Promise<void> {
-    if (sessionSwitchBlocked || sessionChangingRef.current) return
+    if (standaloneMode || sessionSwitchBlocked || sessionChangingRef.current) return
     const transition = beginSessionTransition()
     try {
       await api.setActiveSession(entry.sessionId)
@@ -1107,6 +1209,7 @@ export function App(): React.JSX.Element {
       setSessionTitle(projectedSessionTitle(entry) ?? sessionDisplayTitle(entry))
       await refreshHistory(entry.sessionId)
     } catch (cause) {
+      if (noteStandaloneFallback(cause)) return
       if (sessionTransitionRef.current === transition) {
         setError(cause instanceof Error ? cause.message : String(cause))
       }
@@ -1117,7 +1220,7 @@ export function App(): React.JSX.Element {
 
   /** 删除历史会话：先走官方归档更新索引，再经桥接清理磁盘文件。 */
   async function deleteSession(entry: SessionPickerEntry): Promise<void> {
-    if (entry.running || sessionSwitchBlocked || sessionChangingRef.current) return
+    if (standaloneMode || entry.running || sessionSwitchBlocked || sessionChangingRef.current) return
     const title = projectedSessionTitle(entry) ?? sessionDisplayTitle(entry)
     if (!window.confirm(copy.app.deleteSessionConfirm(title))) return
     try {
@@ -1145,7 +1248,7 @@ export function App(): React.JSX.Element {
   /** Load the session that owns an approval before exposing its decision UI. */
   async function focusApprovalSession(request: ApprovalRequest): Promise<void> {
     const sessionId = request.sessionId
-    if (sessionId === undefined || sessionChangingRef.current || sessionRef.current === sessionId) return
+    if (standaloneMode || sessionId === undefined || sessionChangingRef.current || sessionRef.current === sessionId) return
     const transition = beginSessionTransition()
     let history: HistoryPage | undefined
     let historyError: unknown
@@ -1171,7 +1274,7 @@ export function App(): React.JSX.Element {
 
   /** 新建会话：创建后由 session.active(isNew) 将其绑定到当前标签页。 */
   async function startNewSession(): Promise<void> {
-    if (sessionSwitchBlocked || sessionChangingRef.current) return
+    if (standaloneMode || sessionSwitchBlocked || sessionChangingRef.current) return
     const transition = beginSessionTransition()
     try {
       sessionRef.current = null
@@ -1179,6 +1282,7 @@ export function App(): React.JSX.Element {
       prepareSessionSwitch(false)
       await createSession(transition)
     } catch (cause) {
+      if (noteStandaloneFallback(cause)) return
       if (sessionTransitionRef.current === transition) {
         setError(cause instanceof Error ? cause.message : String(cause))
       }
@@ -1328,15 +1432,43 @@ export function App(): React.JSX.Element {
     }
   }
 
+  /** Keep the ref current for a Host selection after a fast field edit. */
+  function updateSettingsDraft(patch: Partial<PanelSettings>): void {
+    settingsDirtyRef.current = true
+    setSettings((current) => {
+      if (current === null) return current
+      const next = { ...current, ...patch }
+      settingsRef.current = next
+      return next
+    })
+  }
+
+  /**
+   * Update the Host draft only. Nothing is persisted or reconnected until
+   * Save & Connect submits the complete settings object.
+   */
+  function selectBridgeHost(mode: BridgeHostMode): void {
+    settingsDirtyRef.current = true
+    setBridgeHost(mode)
+    const current = settingsRef.current ?? settings
+    if (current === null) return
+    const selection = bridgeHostSelection(mode, current)
+    if (selection.bridgeUrl === current.bridgeUrl && selection.autoConnect === current.autoConnect) return
+    const next = { ...current, bridgeUrl: selection.bridgeUrl, autoConnect: selection.autoConnect }
+    settingsRef.current = next
+    setSettings(next)
+  }
+
   async function saveSettings(): Promise<void> {
     if (settings === null) return
     try {
       const relaySaved = await saveRelayProfiles()
       if (!relaySaved) return
+      setSettingsError(null)
       await api.updateSettings(settings)
-      setShowSettings(false)
+      closeSettings()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setSettingsError(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
@@ -1344,6 +1476,10 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     if (!showSettings || relayLoaded) return
     let cancelled = false
+    const editRevision = relayEditRevisionRef.current
+    // A new settings visit starts from the persisted relay profiles, not a
+    // previous visit's unsaved draft.
+    setRelayProfiles([])
     void (async () => {
       try {
         const described = await api.rpc<{
@@ -1396,7 +1532,7 @@ export function App(): React.JSX.Element {
             ].filter((part) => part !== '').join(', ')).join('\n'),
             setDefault: defaults.provider === key,
           }))
-        if (!cancelled) setRelayProfiles(drafts)
+        if (!cancelled && relayEditRevisionRef.current === editRevision) setRelayProfiles(drafts)
       } catch {
         // The namespace may not exist yet; an empty list still allows creating profiles.
       }
@@ -1406,10 +1542,12 @@ export function App(): React.JSX.Element {
   }, [api, showSettings, relayLoaded])
 
   function updateRelayProfile(index: number, patch: Partial<RelayProfileDraft>): void {
+    relayEditRevisionRef.current += 1
     setRelayProfiles((current) => current.map((profile, at) => at === index ? { ...profile, ...patch } : profile))
   }
 
   function addRelayProfile(): void {
+    relayEditRevisionRef.current += 1
     setRelayNotice(null)
     setRelayProfiles((current) => [...current, {
       key: '',
@@ -1424,6 +1562,7 @@ export function App(): React.JSX.Element {
   }
 
   async function removeRelayProfile(index: number): Promise<void> {
+    relayEditRevisionRef.current += 1
     const profile = relayProfiles[index]
     setRelayProfiles((current) => current.filter((_, at) => at !== index))
     setRelayNotice(null)
@@ -1576,12 +1715,14 @@ export function App(): React.JSX.Element {
     try {
       await api.respondToApproval(request.id, decision)
       if (decision === 'always-allow-reads') {
+        settingsDirtyRef.current = true
         setSettings((current) => current === null ? current : { ...current, sharePageContent: 'auto' })
       }
       if (decision === 'trust-origin' && request.kind === 'action'
         && request.canTrust && request.origins.length === 1) {
         const origin = normalizeTrustedOrigin(request.origins[0])
         if (origin !== undefined) {
+          settingsDirtyRef.current = true
           setSettings((current) => current === null
             ? current
             : { ...current, trustedActionOrigins: [...new Set([...current.trustedActionOrigins, origin])].sort() })
@@ -1605,16 +1746,20 @@ export function App(): React.JSX.Element {
   function addTrustedOrigin(): void {
     const origin = normalizeWebOrigin(trustedOriginInput)
     if (origin === null) return
-    setSettings((current) => current === null
-      ? current
-      : { ...current, trustedActionOrigins: [...new Set([...current.trustedActionOrigins, origin])].sort() })
+    const current = settingsRef.current ?? settings
+    if (current === null) return
+    updateSettingsDraft({
+      trustedActionOrigins: [...new Set([...current.trustedActionOrigins, origin])].sort(),
+    })
     setTrustedOriginInput('')
   }
 
   function removeTrustedOrigin(origin: string): void {
-    setSettings((current) => current === null
-      ? current
-      : { ...current, trustedActionOrigins: current.trustedActionOrigins.filter((candidate) => candidate !== origin) })
+    const current = settingsRef.current ?? settings
+    if (current === null) return
+    updateSettingsDraft({
+      trustedActionOrigins: current.trustedActionOrigins.filter((candidate) => candidate !== origin),
+    })
   }
 
   // 状态栏只显示连接状态；快照上限是技术细节，在设置页说明（见 hint）。
@@ -1628,7 +1773,7 @@ export function App(): React.JSX.Element {
     return (
       <><div className="settings">
         <div className="settings-heading">
-          <button className="icon-button" onClick={() => setShowSettings(false)} aria-label={copy.settings.back}><BackIcon /></button>
+          <button className="icon-button" onClick={closeSettings} aria-label={copy.settings.back}><BackIcon /></button>
           <div>
             <span className="eyebrow">{copy.settings.eyebrow}</span>
             <h1>{copy.settings.title}</h1>
@@ -1637,21 +1782,35 @@ export function App(): React.JSX.Element {
         <UpdateCard copy={copy.update} />
         <div className="settings-panel">
           <label>
-            <span>{copy.settings.bridgeAddress}</span>
-            <small>{copy.settings.bridgeHelp}</small>
-            <input
-              value={settings?.bridgeUrl ?? ''}
-              onChange={(e) => setSettings((prev) => prev === null ? prev : { ...prev, bridgeUrl: e.target.value })}
-              placeholder={copy.settings.bridgePlaceholder}
-            />
+            <span>{copy.settings.bridgeHost}</span>
+            <small>{copy.settings.bridgeHostHelp}</small>
+            <select
+              value={bridgeHost}
+              onChange={(event) => selectBridgeHost(event.target.value as BridgeHostMode)}
+            >
+              <option value="dsh">{copy.settings.bridgeHostDsh}</option>
+              <option value="mcp">{copy.settings.bridgeHostMcp}</option>
+              <option value="custom">{copy.settings.bridgeHostCustom}</option>
+            </select>
           </label>
+          {bridgeHost === 'custom' && (
+            <label>
+              <span>{copy.settings.bridgeAddress}</span>
+              <small>{copy.settings.bridgeHelp}</small>
+              <input
+                value={settings?.bridgeUrl ?? ''}
+                onChange={(e) => updateSettingsDraft({ bridgeUrl: e.target.value })}
+                placeholder={copy.settings.bridgePlaceholder}
+              />
+            </label>
+          )}
           <label>
             <span>Token</span>
             <small>{copy.settings.tokenHelp}</small>
             <input
               type="password"
               value={settings?.token ?? ''}
-              onChange={(e) => setSettings((prev) => prev === null ? prev : { ...prev, token: e.target.value })}
+              onChange={(e) => updateSettingsDraft({ token: e.target.value })}
               placeholder={copy.settings.tokenPlaceholder}
             />
           </label>
@@ -1660,7 +1819,7 @@ export function App(): React.JSX.Element {
             <small>{copy.settings.pageSharingHelp}</small>
             <select
               value={settings?.sharePageContent ?? 'auto'}
-              onChange={(e) => setSettings((prev) => prev === null ? prev : { ...prev, sharePageContent: e.target.value as PanelSettings['sharePageContent'] })}
+              onChange={(e) => updateSettingsDraft({ sharePageContent: e.target.value as PanelSettings['sharePageContent'] })}
             >
               <option value="auto">{copy.settings.sharingAuto}</option>
               <option value="ask">{copy.settings.sharingAsk}</option>
@@ -1682,6 +1841,19 @@ export function App(): React.JSX.Element {
         <div className="settings-panel preference-toggles">
           <label className="setting-toggle">
             <span className="setting-toggle-copy">
+              <strong>{copy.settings.autoConnect}</strong>
+              <small>{copy.settings.autoConnectHelp}</small>
+            </span>
+            <input
+              className="setting-toggle-input"
+              type="checkbox"
+              checked={settings?.autoConnect ?? false}
+              onChange={(event) => updateSettingsDraft({ autoConnect: event.target.checked })}
+            />
+            <span className="setting-toggle-control" aria-hidden="true"><span /></span>
+          </label>
+          <label className="setting-toggle">
+            <span className="setting-toggle-copy">
               <strong>{copy.settings.approvalNotifications}</strong>
               <small>{copy.settings.approvalNotificationsHelp}</small>
             </span>
@@ -1689,9 +1861,7 @@ export function App(): React.JSX.Element {
               className="setting-toggle-input"
               type="checkbox"
               checked={settings?.approvalNotifications ?? true}
-              onChange={(event) => setSettings((current) => current === null
-                ? current
-                : { ...current, approvalNotifications: event.target.checked })}
+              onChange={(event) => updateSettingsDraft({ approvalNotifications: event.target.checked })}
             />
             <span className="setting-toggle-control" aria-hidden="true"><span /></span>
           </label>
@@ -1704,9 +1874,7 @@ export function App(): React.JSX.Element {
               className="setting-toggle-input"
               type="checkbox"
               checked={settings?.autoResumeSession ?? true}
-              onChange={(event) => setSettings((current) => current === null
-                ? current
-                : { ...current, autoResumeSession: event.target.checked })}
+              onChange={(event) => updateSettingsDraft({ autoResumeSession: event.target.checked })}
             />
             <span className="setting-toggle-control" aria-hidden="true"><span /></span>
           </label>
@@ -1719,9 +1887,7 @@ export function App(): React.JSX.Element {
               className="setting-toggle-input"
               type="checkbox"
               checked={settings?.autoFollowActiveTab ?? false}
-              onChange={(event) => setSettings((current) => current === null
-                ? current
-                : { ...current, autoFollowActiveTab: event.target.checked })}
+              onChange={(event) => updateSettingsDraft({ autoFollowActiveTab: event.target.checked })}
             />
             <span className="setting-toggle-control" aria-hidden="true"><span /></span>
           </label>
@@ -1848,9 +2014,10 @@ export function App(): React.JSX.Element {
             </div>
           ))}
         </section>
+        {settingsError !== null && <div className="error">{settingsError}</div>}
         <div className="settings-actions">
-          <button className="primary" onClick={saveSettings}>{copy.settings.save}</button>
-          <button className="secondary" onClick={() => setShowSettings(false)}>{copy.settings.cancel}</button>
+          <button className="primary" disabled={settingsLoading} onClick={saveSettings}>{copy.settings.save}</button>
+          <button className="secondary" onClick={closeSettings}>{copy.settings.cancel}</button>
         </div>
         <p className="hint">{copy.settings.snapshotHint(caps?.snapshotMaxChars ?? DEFAULT_SNAPSHOT_MAX_CHARS)}</p>
       </div>{approvalDialog}</>
@@ -1859,29 +2026,33 @@ export function App(): React.JSX.Element {
 
   return (
     <><div className="app">
-      <header className="topbar">
+      <header className={`topbar${standaloneMode ? ' standalone' : ''}`}>
         <span className="connection" role="status">
           <span className={`dot ${state}`} />
           <span className="connection-label">{statusText}</span>
         </span>
-        <button className="session-menu-trigger" disabled={state !== 'connected' || sessionSwitchBlocked}
-          aria-expanded={showSessionPicker} aria-label={copy.app.openSessions}
-          onClick={() => { void openSessionPicker() }} title={sessionMenuTitle}>
-          <span>{sessionMenuTitle}</span>
-          <ChevronDownIcon />
-        </button>
-        <div className="topbar-actions">
-          <button className="icon-button new-session-trigger" disabled={state !== 'connected' || sessionSwitchBlocked}
-            onClick={() => { void startNewSession() }}
-            aria-label={copy.app.newSession} title={copy.app.newSession}>
-            <PlusIcon />
+        {!standaloneMode && (
+          <button className="session-menu-trigger" disabled={state !== 'connected' || sessionSwitchBlocked}
+            aria-expanded={showSessionPicker} aria-label={copy.app.openSessions}
+            onClick={() => { void openSessionPicker() }} title={sessionMenuTitle}>
+            <span>{sessionMenuTitle}</span>
+            <ChevronDownIcon />
           </button>
-          <button className="icon-button settings-trigger" onClick={() => setShowSettings(true)}
+        )}
+        <div className="topbar-actions">
+          {!standaloneMode && (
+            <button className="icon-button new-session-trigger" disabled={state !== 'connected' || sessionSwitchBlocked}
+              onClick={() => { void startNewSession() }}
+              aria-label={copy.app.newSession} title={copy.app.newSession}>
+              <PlusIcon />
+            </button>
+          )}
+          <button className="icon-button settings-trigger" onClick={() => { void openSettings() }}
             aria-label={copy.app.openSettings} title={copy.app.settings}><SettingsIcon /></button>
         </div>
       </header>
       <TabAffinityBanner state={tabAffinity} copy={copy} onDecision={decideTabAffinity} />
-      {showSessionPicker && (
+      {!standaloneMode && showSessionPicker && (
         <section className="session-picker" aria-label={copy.app.sessions}>
           <div className="session-picker-head">
             <strong>{copy.app.sessions}</strong>
@@ -1924,10 +2095,22 @@ export function App(): React.JSX.Element {
         </section>
       )}
       <div className="messages-pane">
+      {standaloneMode ? (
+        <div className="messages">
+          <div className="empty">
+            <span className="empty-logo"><img src={agentUrl} alt="" /></span>
+            <div>
+              <h1>{copy.app.standaloneTitle}</h1>
+              <p>{copy.app.standaloneDescription}</p>
+            </div>
+          </div>
+        </div>
+      ) : (
+      <>
       <div className="messages" ref={scrollRef} onScroll={syncScrollBottom}>
         {rows.length === 0 && !working && (
           <div className="empty">
-            <span className="empty-logo"><img src={whaleUrl} alt="" /></span>
+            <span className="empty-logo"><img src={agentUrl} alt="" /></span>
             <div>
               <h1>{copy.app.emptyTitle}</h1>
               <p>{copy.app.emptyDescription}</p>
@@ -1940,7 +2123,7 @@ export function App(): React.JSX.Element {
         )}
         {rows.map((row) => (
           <div key={row.seq} className={`row ${row.kind}`}>
-            {row.kind === 'assistant' && <span className="assistant-avatar"><img src={whaleUrl} alt={copy.app.assistant} /></span>}
+            {row.kind === 'assistant' && <span className="assistant-avatar"><img src={agentUrl} alt={copy.app.assistant} /></span>}
             {row.kind === 'tool'
               ? <ToolActivity row={row} copy={copy} />
               : <MessageBody row={row} sessionId={sessionRef.current ?? ''} api={api} copy={copy} />}
@@ -1948,7 +2131,7 @@ export function App(): React.JSX.Element {
         ))}
         {working && question === null && rows[rows.length - 1]?.status !== 'running' && (
           <div className="ai-progress" role="status" aria-label={copy.app.assistantWorking}>
-            <span className="assistant-avatar"><img src={whaleUrl} alt="" /></span>
+            <span className="assistant-avatar"><img src={agentUrl} alt="" /></span>
             <span className="progress-dots" aria-hidden="true"><i /><i /><i /></span>
             <span>{rows[rows.length - 1]?.kind === 'tool' ? copy.app.organizingResults : copy.app.thinking}</span>
           </div>
@@ -1965,8 +2148,10 @@ export function App(): React.JSX.Element {
           <ChevronDownIcon />
         </button>
       )}
+      </>
+      )}
       </div>
-      {question !== null && (
+      {!standaloneMode && question !== null && (
         <QuestionCard
           key={`${question.sessionId}:${question.rpcId}`}
           question={question}
@@ -1977,7 +2162,7 @@ export function App(): React.JSX.Element {
         />
       )}
       {error !== null && <div className="error">{error}</div>}
-      <footer className="composer">
+      {!standaloneMode && (<footer className="composer">
         <div className="composer-box">
           {selection !== null && (
             <SelectionQuote
@@ -2069,7 +2254,7 @@ export function App(): React.JSX.Element {
             )}
           </div>
         </div>
-      </footer>
+      </footer>)}
     </div>{approvalDialog}</>
   )
 }

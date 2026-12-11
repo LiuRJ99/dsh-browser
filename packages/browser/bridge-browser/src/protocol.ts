@@ -71,6 +71,13 @@ export interface BridgeCaps {
   snapshotMaxChars: number
   /** Upper bound on interactive inventory items per snapshot (plugin config). */
   maxInteractiveItems: number
+  /**
+   * Whether the host provides DSH Gateway RPCs (`session.*`, `workspace.*`,
+   * events). Absent means true for backward compatibility. A standalone MCP
+   * host sets this to false so the side panel switches to approval/settings
+   * mode instead of trying to initialize a DSH session.
+   */
+  gateway?: boolean
 }
 
 /** Frames sent by the extension to the bridge plugin. */
@@ -244,6 +251,7 @@ function isCaps(value: unknown): value is BridgeCaps {
     && Number.isInteger(caps.snapshotMaxChars)
     && caps.snapshotMaxChars >= MIN_SNAPSHOT_MAX_CHARS
     && typeof caps.maxInteractiveItems === 'number' && caps.maxInteractiveItems > 0
+    && (caps.gateway === undefined || typeof caps.gateway === 'boolean')
 }
 
 function isToolError(value: unknown): value is ToolError {

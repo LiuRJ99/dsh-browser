@@ -15,6 +15,18 @@ describe('parseBridgeFrame', () => {
     expect(parseBridgeFrame(JSON.stringify({ t: 'hello', token: 'x' }))).toBeUndefined()
   })
 
+  it('parses the optional gateway capability and rejects non-boolean values', () => {
+    const caps = { textOnly: true, snapshotMaxChars: 12000, maxInteractiveItems: 60 }
+    const standalone = { ...caps, gateway: false }
+    expect(parseBridgeFrame(JSON.stringify({ t: 'hello.ok', caps: standalone })))
+      .toEqual({ t: 'hello.ok', caps: standalone })
+    expect(parseBridgeFrame(JSON.stringify({ t: 'hello', token: 't', caps: standalone })))
+      .toEqual({ t: 'hello', token: 't', caps: standalone })
+    expect(parseBridgeFrame(JSON.stringify({ t: 'hello.ok', caps: { ...caps, gateway: 'no' } }))).toBeUndefined()
+    expect(parseBridgeFrame(JSON.stringify({ t: 'hello.ok', caps })))
+      .toEqual({ t: 'hello.ok', caps })
+  })
+
   it('parses rpc and tool frames', () => {
     expect(parseBridgeFrame(JSON.stringify({ t: 'rpc', id: '1', method: 'session.list', payload: {} })))
       .toEqual({ t: 'rpc', id: '1', method: 'session.list', payload: {} })

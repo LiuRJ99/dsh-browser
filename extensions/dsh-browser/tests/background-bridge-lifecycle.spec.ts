@@ -123,7 +123,7 @@ afterEach(() => {
 describe('background bridge lifecycle', () => {
   it('follows Desktop port changes through the stable discovery endpoint', async () => {
     vi.useFakeTimers()
-    const chromeMock = mockChrome()
+    const chromeMock = mockChrome({ settings: { autoConnect: false } })
     let webPort = 49966
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const port = Number(new URL(String(input)).port)
@@ -152,7 +152,9 @@ describe('background bridge lifecycle', () => {
 
   it('keeps a manual address pinned instead of switching it to another Host', async () => {
     vi.useFakeTimers()
-    const chromeMock = mockChrome({ settings: { bridgeUrl: 'ws://127.0.0.1:49966/ext/bridge' } })
+    const chromeMock = mockChrome({
+      settings: { bridgeUrl: 'ws://127.0.0.1:49966/ext/bridge', autoConnect: false },
+    })
     const fetchMock = vi.fn(async (_input: string | URL) => new Response(null, { status: 503 }))
     vi.stubGlobal('fetch', fetchMock)
     vi.stubGlobal('WebSocket', FakeWebSocket)
@@ -166,7 +168,7 @@ describe('background bridge lifecycle', () => {
     panel.onDisconnect.emit()
   })
 
-  it('does not probe, connect, or arm keepalive just because the extension loads', async () => {
+  it('does not probe, connect, or arm keepalive by default (auto-connect off)', async () => {
     const chromeMock = mockChrome()
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       wsUrl: 'ws://127.0.0.1:3080/ext/bridge',
@@ -184,7 +186,7 @@ describe('background bridge lifecycle', () => {
   })
 
   it('abandons an in-flight discovery when the last panel closes', async () => {
-    const chromeMock = mockChrome()
+    const chromeMock = mockChrome({ settings: { autoConnect: false } })
     let finishDiscovery!: (response: Response) => void
     const fetchMock = vi.fn(async () => await new Promise<Response>((resolve) => {
       finishDiscovery = resolve
@@ -208,7 +210,7 @@ describe('background bridge lifecycle', () => {
   })
 
   it('does not let keepalive reclaim a bridge that replaced this client', async () => {
-    const chromeMock = mockChrome()
+    const chromeMock = mockChrome({ settings: { autoConnect: false } })
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       wsUrl: 'ws://127.0.0.1:3080/ext/bridge',
     }), { status: 200 }))
@@ -236,10 +238,162 @@ describe('background bridge lifecycle', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
+  it('auto-connects to an explicitly configured bridge without a panel', async () => {
+    vi.useFakeTimers()
+    const chromeMock = mockChrome({
+      settings: { bridgeUrl: 'ws://127.0.0.1:43190/ext/bridge', autoConnect: true },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      wsUrl: 'ws://127.0.0.1:43190/ext/bridge',
+    }), { status: 200 })))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(FakeWebSocket.instances[0]!.url).toBe('ws://127.0.0.1:43190/ext/bridge')
+    expect(chromeMock.alarms.create).toHaveBeenCalledWith('bridge-keepalive', { periodInMinutes: 0.5 })
+  })
+
+  it('auto-connects through discovery when manually enabled with a blank address', async () => {
+    vi.useFakeTimers()
+    const chromeMock = mockChrome({ settings: { autoConnect: true } })
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      wsUrl: 'ws://127.0.0.1:3080/ext/bridge',
+    }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(fetchMock).toHaveBeenCalled()
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(FakeWebSocket.instances[0]!.url).toBe('ws://127.0.0.1:3080/ext/bridge')
+    expect(chromeMock.alarms.create).toHaveBeenCalledWith('bridge-keepalive', { periodInMinutes: 0.5 })
+  })
+
+  it('keeps the bridge connection after the side panel closes with auto-connect on', async () => {
+    vi.useFakeTimers()
+    const chromeMock = mockChrome({ settings: { autoConnect: true } })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      wsUrl: 'ws://127.0.0.1:3080/ext/bridge',
+    }), { status: 200 })))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    await vi.advanceTimersByTimeAsync(0)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    await vi.advanceTimersByTimeAsync(0)
+    socket.receive({
+      t: 'hello.ok',
+      caps: { textOnly: true, snapshotMaxChars: 32_000, maxInteractiveItems: 60 },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    const panel = panelPort()
+    chromeMock.onConnect.emit(panel.port)
+    await vi.advanceTimersByTimeAsync(0)
+    panel.onDisconnect.emit()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(socket.readyState).toBe(FakeWebSocket.OPEN)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
+  it('backs off discovery retries when auto-connect is on and no local bridge exists', async () => {
+    vi.useFakeTimers()
+    mockChrome({ settings: { autoConnect: true } })
+    const fetchMock = vi.fn(async () => new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    const flush = async (): Promise<void> => {
+      for (let index = 0; index < 20; index += 1) await vi.advanceTimersByTimeAsync(0)
+    }
+    await flush()
+
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+    expect(FakeWebSocket.instances).toHaveLength(0)
+
+    await vi.advanceTimersByTimeAsync(4_999)
+    expect(fetchMock).toHaveBeenCalledTimes(6)
+
+    await vi.advanceTimersByTimeAsync(1)
+    await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(12)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flush()
+    expect(fetchMock).toHaveBeenCalledTimes(18)
+  })
+
+  it('auto-connect reconnects after a transient socket loss without a panel', async () => {
+    vi.useFakeTimers()
+    mockChrome({
+      settings: { bridgeUrl: 'ws://127.0.0.1:43190/ext/bridge', autoConnect: true },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      wsUrl: 'ws://127.0.0.1:43190/ext/bridge',
+    }), { status: 200 })))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    await vi.advanceTimersByTimeAsync(0)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    await vi.advanceTimersByTimeAsync(0)
+    first.receive({
+      t: 'hello.ok',
+      caps: { textOnly: true, snapshotMaxChars: 32_000, maxInteractiveItems: 60 },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    first.close(1001, 'server closing')
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(FakeWebSocket.instances[1]!.url).toBe('ws://127.0.0.1:43190/ext/bridge')
+  })
+
+  it('auto-connect does not reclaim a bridge that replaced this client', async () => {
+    vi.useFakeTimers()
+    const chromeMock = mockChrome({
+      settings: { bridgeUrl: 'ws://127.0.0.1:43190/ext/bridge', autoConnect: true },
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      wsUrl: 'ws://127.0.0.1:43190/ext/bridge',
+    }), { status: 200 })))
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+
+    await import('../src/background/index.ts')
+    await vi.advanceTimersByTimeAsync(0)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    await vi.advanceTimersByTimeAsync(0)
+    socket.receive({
+      t: 'hello.ok',
+      caps: { textOnly: true, snapshotMaxChars: 32_000, maxInteractiveItems: 60 },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    socket.close(4000, 'replaced')
+
+    chromeMock.alarms.onAlarm.emit({ name: 'bridge-keepalive', scheduledTime: Date.now() })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(FakeWebSocket.instances).toHaveLength(1)
+  })
+
   it('invalidates stale connection settings when their save outlives the panel', async () => {
     let finishSettingsWrite!: () => void
     const settingsWrite = new Promise<void>((resolve) => { finishSettingsWrite = resolve })
-    const chromeMock = mockChrome({ localSet: async () => await settingsWrite })
+    const chromeMock = mockChrome({
+      localSet: async () => await settingsWrite,
+      settings: { autoConnect: false },
+    })
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       wsUrl: 'ws://127.0.0.1:3080/ext/bridge',
     }), { status: 200 }))
