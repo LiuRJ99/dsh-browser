@@ -71,6 +71,13 @@ export interface PanelCopy {
     bridgePlaceholder: string
     tokenHelp: string
     tokenPlaceholder: string
+    autoConnect: string
+    autoConnectHelp: string
+    bridgeHost: string
+    bridgeHostHelp: string
+    bridgeHostDsh: string
+    bridgeHostMcp: string
+    bridgeHostCustom: string
     pageSharing: string
     pageSharingHelp: string
     sharingAuto: string
@@ -92,6 +99,7 @@ export interface PanelCopy {
     removeOrigin: (origin: string) => string
     save: string
     cancel: string
+    loadSettingsFailed: string
     snapshotHint: (maxChars: number) => string
     relaySection: string
     relayHelp: string
@@ -169,6 +177,8 @@ export interface PanelCopy {
     deletePurgeFailed: (reason: string) => string
     emptyTitle: string
     emptyDescription: string
+    standaloneTitle: string
+    standaloneDescription: string
     overviewPage: string
     overviewPrompt: string
     assistant: string
@@ -210,7 +220,7 @@ export interface PanelCopy {
 }
 
 const EN: PanelCopy = {
-  documentTitle: 'dsh Browser Assistant',
+  documentTitle: 'Agent Browser Assistant',
   status: {
     connected: 'Connected',
     connecting: 'Connecting…',
@@ -294,9 +304,16 @@ const EN: PanelCopy = {
     title: 'Settings',
     bridgeAddress: 'Bridge address',
     bridgeHelp: 'Leave blank to detect a local service automatically',
-    bridgePlaceholder: 'Auto-detect 3080 / 3081 / 3090 / 14389 / 43189',
+    bridgePlaceholder: 'Auto-detect 3080 / 3081 / 3090 / 14389 / 43189 / 43190',
     tokenHelp: 'Required by Firefox and remote deployments',
     tokenPlaceholder: 'Required for Firefox / remote deployments',
+    autoConnect: 'Keep the bridge connected without the side panel',
+    autoConnectHelp: 'Connect automatically, including after the service worker restarts. Works with automatic discovery or a configured address. The side panel is still used for approvals unless the origin is trusted.',
+    bridgeHost: 'Host',
+    bridgeHostHelp: 'Choose how the extension reaches the browser bridge',
+    bridgeHostDsh: 'DSH (auto-detect 43189)',
+    bridgeHostMcp: 'Claude Code MCP (127.0.0.1:43190)',
+    bridgeHostCustom: 'Custom address',
     pageSharing: 'Page content sharing',
     pageSharingHelp: 'Control when the assistant can read page text',
     sharingAuto: 'Share automatically (default)',
@@ -318,6 +335,7 @@ const EN: PanelCopy = {
     removeOrigin: (origin) => `Remove ${origin}`,
     save: 'Save & Connect',
     cancel: 'Cancel',
+    loadSettingsFailed: 'Could not load saved settings; the form below may be an unsaved draft. Close and reopen Settings to retry.',
     snapshotHint: (maxChars) => `Page snapshots are limited to ${maxChars} characters and longer content is truncated. Change snapshotMaxChars in the dsh plugin to adjust this limit.`,
     relaySection: 'Models & API relay',
     relayHelp: 'Point the assistant at your own API relay. Each profile becomes one provider route; changes take effect on the next message without a restart.',
@@ -366,7 +384,7 @@ const EN: PanelCopy = {
     availableManagedBody: 'Copy the managed update command and run it in Terminal.',
     availableCheckoutBody: 'Pull or switch to the revision you want in the original checkout, then rerun its installer.',
     availableUnknownBody: 'This copy predates install-source metadata. Use the same update flow you originally installed with; no command will be copied.',
-    reloadReminder: 'After updating, open chrome://extensions, find “dsh Browser Assistant,” click the rotating-arrow Reload button on its card, then restart dsh.',
+    reloadReminder: 'After updating, open chrome://extensions, find “Agent Browser Assistant,” click the rotating-arrow Reload button on its card, then restart dsh.',
     loadingInstall: 'Identifying install…',
     managedInstall: 'Managed install',
     checkoutInstall: 'Local checkout',
@@ -395,6 +413,8 @@ const EN: PanelCopy = {
     deletePurgeFailed: (reason) => `Removed from the list, but file cleanup failed (it may reappear after dsh restarts): ${reason}`,
     emptyTitle: 'Hand me the current page',
     emptyDescription: 'I can read the page, find information, and click, fill, or navigate for you.',
+    standaloneTitle: 'Claude Code mode',
+    standaloneDescription: 'Give browser instructions in Claude Code. This panel only handles approvals, settings, and tab binding; chat is unavailable here. Switch Host to DSH to restore chat.',
     overviewPage: 'Give me an overview',
     overviewPrompt: 'First give me an overview of the current page, tell me the most important information, and wait for my next instruction.',
     assistant: 'Assistant',
@@ -436,7 +456,7 @@ const EN: PanelCopy = {
 }
 
 const ZH: PanelCopy = {
-  documentTitle: 'dsh 浏览器助手',
+  documentTitle: 'Agent 浏览器助手',
   status: {
     connected: '已连接',
     connecting: '连接中…',
@@ -520,9 +540,16 @@ const ZH: PanelCopy = {
     title: '设置',
     bridgeAddress: '桥地址',
     bridgeHelp: '留空时自动检测本机服务',
-    bridgePlaceholder: '自动检测 3080 / 3081 / 3090 / 14389 / 43189',
+    bridgePlaceholder: '自动检测 3080 / 3081 / 3090 / 14389 / 43189 / 43190',
     tokenHelp: 'Firefox 和远程部署需要填写',
     tokenPlaceholder: 'Firefox / 远程部署时填写',
+    autoConnect: '侧栏关闭时也保持桥连接',
+    autoConnectHelp: '自动连接，并在 Service Worker 重启后重连。自动发现或自定义地址均可；未预信任的站点仍会在侧栏请求审批。',
+    bridgeHost: '宿主',
+    bridgeHostHelp: '选择扩展连接的浏览器桥宿主',
+    bridgeHostDsh: 'DSH（自动发现 43189）',
+    bridgeHostMcp: 'Claude Code MCP（127.0.0.1:43190）',
+    bridgeHostCustom: '自定义地址',
     pageSharing: '页面内容共享',
     pageSharingHelp: '控制助手何时可以读取页面文字',
     sharingAuto: '自动共享（默认）',
@@ -544,6 +571,7 @@ const ZH: PanelCopy = {
     removeOrigin: (origin) => `移除 ${origin}`,
     save: '保存并连接',
     cancel: '取消',
+    loadSettingsFailed: '无法读取已保存的设置；下方可能是未保存的草稿。请关闭并重新打开设置页重试。',
     snapshotHint: (maxChars) => `页面快照上限为 ${maxChars} 字符，超出内容会被截断。可在 dsh 插件中调整 snapshotMaxChars。`,
     relaySection: '模型与中转服务',
     relayHelp: '把助手接到你自己的 API 中转站。每个档案对应一条提供方路由，保存后下一条消息即生效，无需重启。',
@@ -592,7 +620,7 @@ const ZH: PanelCopy = {
     availableManagedBody: '复制托管更新命令并在终端运行。',
     availableCheckoutBody: '请先在原 checkout 中 pull 或切换到目标 revision，再重新运行其中的安装脚本。',
     availableUnknownBody: '这个副本没有安装来源记录。请沿用最初的更新方式；这里不会复制可能覆盖来源的命令。',
-    reloadReminder: '更新完成后，打开 chrome://extensions，找到“dsh 浏览器助手”，点击卡片上的“重新加载”旋转箭头，然后重启 dsh。',
+    reloadReminder: '更新完成后，打开 chrome://extensions，找到“Agent 浏览器助手”，点击卡片上的“重新加载”旋转箭头，然后重启 dsh。',
     loadingInstall: '正在识别安装来源…',
     managedInstall: '托管安装',
     checkoutInstall: '本地 checkout',
@@ -621,6 +649,8 @@ const ZH: PanelCopy = {
     deletePurgeFailed: (reason) => `已从列表移除，但文件清理失败（dsh 重启后可能再次出现）：${reason}`,
     emptyTitle: '把当前页面交给我',
     emptyDescription: '我可以阅读页面、查找信息，也可以替你点击、填写和导航。',
+    standaloneTitle: 'Claude Code 模式',
+    standaloneDescription: '浏览器操作请直接在 Claude Code 对话里下指令。本侧栏只负责审批、设置和标签页绑定，此模式下没有聊天框。切回 Host 为 DSH 即可恢复聊天。',
     overviewPage: '先概览这个页面',
     overviewPrompt: '请先概览当前页面，告诉我最重要的信息，并等待我的下一步指令。',
     assistant: '助手',

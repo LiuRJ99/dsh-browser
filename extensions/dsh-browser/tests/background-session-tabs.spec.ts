@@ -190,6 +190,7 @@ function mockChrome(options: {
         get: vi.fn(async () => ({
           dshSettings: {
             bridgeUrl: 'ws://127.0.0.1:3080/ext/bridge',
+            autoConnect: false,
             trustedActionOrigins: options.trustedActionOrigins ?? [],
             sharePageContent: options.sharePageContent ?? 'auto',
             ...(options.trustedActionOriginsVersion === undefined

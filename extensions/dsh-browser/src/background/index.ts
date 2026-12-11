@@ -43,7 +43,8 @@ import { BRIDGE_CONFIG_PATH, BRIDGE_PATH } from '@yuxianglin/dsh-bridge-browser/
 import { bindOpenedTabAffinity } from './open-tab-binding.ts'
 import { SessionTabGroups } from './session-tab-groups.ts'
 import { BridgeClient, type BridgeState } from './bridge.ts'
-import { createRpc } from './rpc.ts'
+import { discoveryRetryDelay } from './discovery-retry.ts'
+import { BridgeRpcError, createRpc } from './rpc.ts'
 import {
   dispatchOpenTab,
   dispatchToolCall,
@@ -90,6 +91,11 @@ const TRUSTED_ORIGINS_VERSION = 1 as const
 export interface Settings {
   bridgeUrl: string
   token: string
+  /**
+   * Keep the bridge connected even when no side panel is open. Defaults to off;
+   * when enabled, a blank bridgeUrl participates in zero-config discovery.
+   */
+  autoConnect: boolean
   sharePageContent: 'ask' | 'auto' | 'off'
   /** Origins whose state-changing actions may run without another prompt. */
   trustedActionOrigins: string[]
@@ -107,6 +113,9 @@ const SETTINGS_DEFAULTS: Settings = {
   // 空地址 = 自动探测本机 dsh（零配置）；手动填地址时优先手动。
   bridgeUrl: '',
   token: '',
+  // The feature is opt-in: the side panel triggers the connection unless the
+  // user explicitly enables background auto-connect.
+  autoConnect: false,
   sharePageContent: 'auto',
   trustedActionOrigins: [],
   trustedActionOriginsVersion: TRUSTED_ORIGINS_VERSION,
@@ -119,9 +128,10 @@ const SETTINGS_DEFAULTS: Settings = {
  * 自动探测的候选端口：
  * - dsh web（CLI）默认 3080，端口被占时依次回退 3081 / 3090；
  * - 官方 DSH Desktop 使用 `--port 0`；桥插件在 43189 发布当前实际桥地址；
- * - 14389 为历史桌面应用端口，保留兼容旧版。
+ * - 14389 为历史桌面应用端口，保留兼容旧版；
+ * - 43190 是独立 `dsh-browser-mcp` 宿主的默认端口（无 DSH 时使用）。
  */
-const DISCOVERY_PORTS = [3080, 3081, 3090, 14389, 43189]
+const DISCOVERY_PORTS = [3080, 3081, 3090, 14389, 43189, 43190]
 const LEGACY_LOCAL_URL = 'ws://127.0.0.1:3080'
 
 /** 探测本机 dsh 的桥地址：fetch /ext/bridge-config 直到成功。 */
@@ -176,6 +186,12 @@ const panelPorts = new Set<chrome.runtime.Port>()
 const BRIDGE_KEEPALIVE_ALARM = 'bridge-keepalive'
 /** Invalidates an asynchronous discovery attempt when its panel lease ends. */
 let bridgeStartRevision = 0
+/** Pending automatic-discovery retry; null when no sweep is scheduled. */
+let discoveryRetryTimer: ReturnType<typeof setTimeout> | undefined
+/** 1-based retry attempt for the 5s→60s discovery backoff. */
+let discoveryRetryAttempt = 0
+/** Synthetic status while discovery is in flight or backing off with no client. */
+let discoveryStatus: BridgeState | null = null
 const interactionResponses = new InteractionResponseRouter()
 const transientEvents = new TransientEventCache()
 const tabAffinity = new TabAffinityController()
@@ -304,6 +320,7 @@ function normalizeSettings(candidate: Settings): Settings {
     approvalNotifications: candidate.approvalNotifications !== false,
     autoResumeSession: candidate.autoResumeSession !== false,
     autoFollowActiveTab: candidate.autoFollowActiveTab === true,
+    autoConnect: candidate.autoConnect === true,
   }
 }
 
@@ -314,6 +331,54 @@ const settingsReady = loadSettings().then((loaded) => {
   settingsLoaded = true
 })
 
+/**
+ * Auto-connect is opt-in. When enabled, a blank bridgeUrl means zero-config
+ * discovery (DSH 43189 / standalone MCP 43190); a configured URL pins the
+ * target. When disabled, only an open side panel starts the bridge.
+ */
+function autoConnectActive(): boolean {
+  return settingsLoaded && settings.autoConnect
+}
+
+/** The bridge should stay connected while a panel is open or auto-connect is active. */
+function bridgeShouldRun(): boolean {
+  return panelPorts.size > 0 || autoConnectActive()
+}
+
+/** Current status, including discovery sweeps that have no BridgeClient yet. */
+function currentBridgeState(): BridgeState {
+  return bridge?.state ?? discoveryStatus ?? 'stopped'
+}
+
+function clearDiscoveryRetry(): void {
+  if (discoveryRetryTimer !== undefined) {
+    clearTimeout(discoveryRetryTimer)
+    discoveryRetryTimer = undefined
+  }
+}
+
+function resetDiscoveryRetry(): void {
+  clearDiscoveryRetry()
+  discoveryRetryAttempt = 0
+}
+
+/** Schedule the next blank-URL discovery sweep with exponential backoff. */
+function scheduleDiscoveryRetry(): void {
+  if (!autoConnectActive() || discoveryRetryTimer !== undefined) return
+  discoveryRetryAttempt += 1
+  const delay = discoveryRetryDelay(discoveryRetryAttempt)
+  console.warn(`[dsh-browser] no local bridge found; retrying discovery in ${Math.round(delay / 1000)}s`)
+  discoveryRetryTimer = setTimeout(() => {
+    discoveryRetryTimer = undefined
+    if (!autoConnectActive()) {
+      discoveryStatus = null
+      broadcastStatus()
+      return
+    }
+    void startBridge()
+  }, delay)
+}
+
 function armBridgeKeepalive(): void {
   chrome.alarms.create(BRIDGE_KEEPALIVE_ALARM, { periodInMinutes: 0.5 })
 }
@@ -323,7 +388,7 @@ function disarmBridgeKeepalive(): void {
 }
 
 function broadcastStatus(): void {
-  const payload = { type: 'status', state: bridge?.state ?? ('stopped' as BridgeState), caps }
+  const payload = { type: 'status', state: currentBridgeState(), caps }
   for (const port of panelPorts) {
     try { port.postMessage(payload) } catch { /* port already closed */ }
   }
@@ -495,11 +560,11 @@ function notifyApproval(request: ApprovalRequest, _windowId: number): void {
   const copy = getUiLocale() === 'zh'
     ? {
         title: '浏览器操作等待确认',
-        message: '点击通知打开 dsh 浏览器助手，并在 60 秒内确认或拒绝。',
+        message: '点击通知打开 Agent 浏览器助手，并在 60 秒内确认或拒绝。',
       }
     : {
         title: 'Browser action awaiting approval',
-        message: 'Click to open dsh Browser Assistant, then allow or deny within 60 seconds.',
+        message: 'Click to open Agent Browser Assistant, then allow or deny within 60 seconds.',
       }
   void Promise.resolve(chrome.notifications.create(approvalNotificationId(request.id), {
     type: 'basic',
@@ -1198,6 +1263,12 @@ async function handleAttachTabCall(
     const sid = effectiveSessionId ?? 'default'
     commitAction?.()
     const previous = tabAffinity.attachSessionTab(sid, summarizeTab(currentTab) ?? summary)
+    // An anonymous caller (control route / standalone MCP host) has no panel
+    // session to associate with this binding. attachSessionTab would make the
+    // synthetic 'default' id the focused session; later approvals would then
+    // carry a session the panel cannot load and the dialog would stay hidden.
+    // Keep the tab binding, but leave the focused session empty.
+    if (call.sessionId === undefined) tabAffinity.restoreFocusedSession(null)
     removeOrphanBlankTab(previous, tabId)
     resetTabSnapshot(tabId)
     persistTabAffinity()
@@ -1371,21 +1442,53 @@ function cancelAllToolCalls(): void {
 /** (Re)start the bridge with the current settings. 零配置：地址留空时自动探测；回环连接无需 token。 */
 async function startBridge(): Promise<void> {
   const revision = ++bridgeStartRevision
-  if (panelPorts.size === 0) return
+  clearDiscoveryRetry()
+  if (!bridgeShouldRun()) {
+    discoveryStatus = null
+    return
+  }
+  // Let the affinity restore finish before the bridge generation starts, so a
+  // late storage read cannot re-install a focused session after the
+  // stopped-generation reset below.
+  await affinityReady.catch(() => {})
+  if (revision !== bridgeStartRevision || !bridgeShouldRun()) {
+    discoveryStatus = null
+    return
+  }
   let url = settings.bridgeUrl
   if (url === '') {
-    url = await discoverBridge(() => revision === bridgeStartRevision && panelPorts.size > 0) ?? ''
+    // Blank address = zero-config sweep across the local DSH/MCP ports.
+    discoveryStatus = 'connecting'
+    broadcastStatus()
+    url = await discoverBridge(() => revision === bridgeStartRevision && bridgeShouldRun()) ?? ''
   }
-  // Discovery is asynchronous. A panel may have closed or a newer settings
-  // update may have started while its fetches were in flight.
-  if (revision !== bridgeStartRevision || panelPorts.size === 0) return
+  // Discovery is asynchronous. A panel may have closed, auto-connect may have
+  // been turned off, or a newer settings update may have started while its
+  // fetches were in flight.
+  if (revision !== bridgeStartRevision || !bridgeShouldRun()) {
+    discoveryStatus = null
+    broadcastStatus()
+    return
+  }
   if (url === '') {
     bridge?.stop()
     bridge = null
     rpc = null
-    broadcastStatus()
+    if (autoConnectActive()) {
+      // Keep retrying with 5s→60s backoff; the panel sees "Reconnecting…".
+      discoveryStatus = 'reconnecting'
+      broadcastStatus()
+      scheduleDiscoveryRetry()
+    } else {
+      // Side-panel-triggered mode: no automatic retry, show disconnected.
+      discoveryStatus = null
+      discoveryRetryAttempt = 0
+      broadcastStatus()
+    }
     return
   }
+  discoveryRetryAttempt = 0
+  discoveryStatus = null
   // 手动填的地址常只有主机部分（如 ws://127.0.0.1:3080）；桥路径是协议
   // 常量，缺省时自动补全，避免连到根路径失败。
   try {
@@ -1404,9 +1507,16 @@ async function startBridge(): Promise<void> {
           interactionResponses.failAll(responseMessages().disconnected)
           transientEvents.clear()
         }
+        if (state === 'stopped') {
+          // A stopped generation ends the panel's session association. Clear
+          // the focused session so a later tool call without an explicit
+          // sessionId cannot attach a stale session to an approval request the
+          // panel can no longer display.
+          tabAffinity.restoreFocusedSession(null)
+        }
         broadcastStatus()
         if (state === 'stopped') refreshResumeHints()
-        if (state === 'stopped' && panelPorts.size === 0) disarmBridgeKeepalive()
+        if (state === 'stopped' && panelPorts.size === 0 && !autoConnectActive()) disarmBridgeKeepalive()
       },
       onFrame: (frame) => {
         if (frame.t === 'event') {
@@ -1426,7 +1536,7 @@ async function startBridge(): Promise<void> {
         broadcastStatus()
         void pushBudgetToControlledTab(negotiated)
       },
-    }, probeBridge, () => panelPorts.size > 0, async (shouldContinue) => {
+    }, probeBridge, () => bridgeShouldRun(), async (shouldContinue) => {
       // A manually configured address stays pinned. Auto mode follows a Host
       // restart by querying the stable discovery endpoint again (#107).
       if (settings.bridgeUrl !== '') return undefined
@@ -1545,7 +1655,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (!panelPorts.has(port)) return
     if (bridge === null || bridge.state === 'stopped') return startBridge()
   })
-  try { port.postMessage({ type: 'status', state: bridge?.state ?? ('stopped' as BridgeState), caps }) } catch { /* port closed */ }
+  try { port.postMessage({ type: 'status', state: currentBridgeState(), caps }) } catch { /* port closed */ }
   void affinityReady.then(async () => {
     await syncActiveTab()
     try { port.postMessage({ type: 'tab-affinity', state: tabAffinity.snapshot() }) } catch { /* port closed */ }
@@ -1598,7 +1708,10 @@ chrome.runtime.onConnect.addListener((port) => {
                 type: 'rpc.result',
                 id: rpcMsg.id,
                 ok: false,
-                error: { code: 'bridge-unavailable', message: error instanceof Error ? error.message : String(error) },
+                error: {
+                  code: error instanceof BridgeRpcError ? error.code : 'bridge-unavailable',
+                  message: error instanceof Error ? error.message : String(error),
+                },
               })
             } catch { /* port closed */ }
           },
@@ -1627,21 +1740,52 @@ chrome.runtime.onConnect.addListener((port) => {
         const requestId = typeof settingsMsg.id === 'string' ? settingsMsg.id : undefined
         void settingsReady.then(async () => {
           try {
-            const previousConnection = { bridgeUrl: settings.bridgeUrl, token: settings.token }
+            const previousConnection = {
+              bridgeUrl: settings.bridgeUrl,
+              token: settings.token,
+              autoConnect: settings.autoConnect,
+            }
             await persistSettings(settingsMsg.settings)
             if (settings.autoFollowActiveTab) automaticallyFollowActiveTab()
             syncSelectionWatch()
             const connectionChanged = settings.bridgeUrl !== previousConnection.bridgeUrl
               || settings.token !== previousConnection.token
-            if (panelPorts.size > 0) {
-              if (connectionChanged) await startBridge()
-              broadcastStatus()
-            } else if (connectionChanged) {
+            const autoConnectChanged = settings.autoConnect !== previousConnection.autoConnect
+            if (connectionChanged) {
+              // Host switch: drop the old target before discovery/connection
+              // starts, so the extension never holds two bridge slots.
               bridgeStartRevision += 1
               bridge?.stop()
               bridge = null
               rpc = null
               caps = null
+              resetDiscoveryRetry()
+              discoveryStatus = null
+            }
+            if (!settings.autoConnect) {
+              // Turning auto-connect off cancels a pending blank-URL sweep.
+              resetDiscoveryRetry()
+              if (discoveryStatus !== null) {
+                discoveryStatus = null
+                broadcastStatus()
+              }
+            }
+            const shouldRun = bridgeShouldRun()
+            if (shouldRun) {
+              // Start on a connection change, or when auto-connect was just
+              // enabled and no bridge client exists yet. A panel-only session
+              // with an existing client must not be restarted needlessly.
+              if (connectionChanged || bridge === null) await startBridge()
+              if (autoConnectActive()) armBridgeKeepalive()
+              broadcastStatus()
+            } else if (connectionChanged || autoConnectChanged) {
+              bridgeStartRevision += 1
+              bridge?.stop()
+              bridge = null
+              rpc = null
+              caps = null
+              resetDiscoveryRetry()
+              discoveryStatus = null
               broadcastStatus()
               disarmBridgeKeepalive()
             }
@@ -1814,7 +1958,7 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       case 'request-status':
         try {
-          port.postMessage({ type: 'status', state: bridge?.state ?? ('stopped' as BridgeState), caps })
+          port.postMessage({ type: 'status', state: currentBridgeState(), caps })
           port.postMessage({ type: 'tab-affinity', state: tabAffinity.snapshot() })
           const statusWindowId = panelWindows.get(port)
           if (statusWindowId !== undefined) {
@@ -1852,11 +1996,22 @@ chrome.runtime.onConnect.addListener((port) => {
     syncSelectionWatch()
     if (panelPorts.size === 0) {
       bridgeStartRevision += 1
-      bridge?.suspendReconnect()
+      // Auto-connect keeps the reconnect loop alive with no panel. Otherwise a
+      // disconnected client is suspended and a pending discovery sweep stops
+      // until a panel or settings save resumes it.
+      if (!autoConnectActive()) {
+        bridge?.suspendReconnect()
+        resetDiscoveryRetry()
+        if (discoveryStatus !== null) {
+          discoveryStatus = null
+          broadcastStatus()
+        }
+      }
       sessionTrustedActionOrigins.clear()
       sessionAdvancedPermissions.clear()
       approvals.notifyPending()
-      if (bridge?.state !== 'connected') disarmBridgeKeepalive()
+      if (autoConnectActive()) armBridgeKeepalive()
+      else if (bridge?.state !== 'connected') disarmBridgeKeepalive()
     }
   })
 })
@@ -1958,6 +2113,16 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== BRIDGE_KEEPALIVE_ALARM) return
+  if (autoConnectActive()) {
+    // The WebSocket itself keeps the MV3 worker alive while connected. If the
+    // worker restarted, the boot continuation reconnects. Do not reclaim the
+    // slot after a 4000 replacement or a settings-driven stop here, and do not
+    // duplicate a discovery sweep that already has a backoff timer pending.
+    if (bridge === null && discoveryRetryTimer === undefined) {
+      void settingsReady.then(() => startBridge())
+    }
+    return
+  }
   if (panelPorts.size === 0) {
     if (bridge === null || bridge.state !== 'connected') disarmBridgeKeepalive()
     return
@@ -1996,8 +2161,20 @@ if (import.meta.env.EXT_TARGET === 'firefox') {
 }
 
 // Alarms survive some extension/service-worker restarts. Remove any stale
-// schedule left by an older eager-connection build; onConnect re-arms it.
+// schedule left by an older eager-connection build; onConnect or auto-connect
+// re-arms it.
 disarmBridgeKeepalive()
 
-// `settingsReady` intentionally has no bridge-start continuation: opening a
-// side panel is the first action allowed to claim the bridge connection.
+// Auto-connect is the default, including for a blank bridgeUrl (zero-config
+// discovery of DSH 43189 or the standalone MCP host 43190). A panel that opens
+// first wins the start race; startBridge's revision guard prevents a duplicate.
+void settingsReady.then(async () => {
+  if (!autoConnectActive()) return
+  // Wait for the affinity restore before clearing the focus: otherwise a late
+  // storage read could re-install a session id from a previous DSH connection.
+  await affinityReady.catch(() => {})
+  if (!autoConnectActive() || bridge !== null) return
+  tabAffinity.restoreFocusedSession(null)
+  armBridgeKeepalive()
+  void startBridge()
+})

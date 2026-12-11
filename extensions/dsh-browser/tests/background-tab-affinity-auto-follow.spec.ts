@@ -88,7 +88,7 @@ function mockChrome(
     sidePanel: { open: vi.fn(async () => {}), setPanelBehavior: vi.fn(async () => {}) },
     storage: {
       local: {
-        get: vi.fn(async () => ({ dshSettings: { autoFollowActiveTab } })),
+        get: vi.fn(async () => ({ dshSettings: { autoFollowActiveTab, autoConnect: false } })),
         set: vi.fn(async () => {}),
       },
       session: {

@@ -120,6 +120,14 @@ textarea:focus-visible {
   background: rgba(255, 255, 255, 0.92);
 }
 
+/* Standalone mode hides the session/new-chat buttons; collapse the empty
+   middle grid column so the status and settings button do not look stranded.
+   DSH keeps the original three-column layout. */
+.topbar.standalone {
+  grid-template-columns: minmax(70px, 1fr) auto;
+  gap: 12px;
+}
+
 .tab-affinity {
   position: relative;
   flex: 0 0 auto;
@@ -711,18 +719,18 @@ textarea:focus-visible {
   animation-timing-function: ease-in-out;
 }
 
-.dance-spin { animation-name: whale-spin; }
-.dance-hop { animation-name: whale-hop; }
-.dance-sway { animation-name: whale-sway; }
-.dance-wiggle { animation-name: whale-wiggle; animation-duration: 0.7s; }
+.dance-spin { animation-name: mascot-spin; }
+.dance-hop { animation-name: mascot-hop; }
+.dance-sway { animation-name: mascot-sway; }
+.dance-wiggle { animation-name: mascot-wiggle; animation-duration: 0.7s; }
 
-@keyframes whale-spin {
+@keyframes mascot-spin {
   from { transform: rotate(0) scale(1); }
   50% { transform: rotate(180deg) scale(1.15); }
   to { transform: rotate(360deg) scale(1); }
 }
 
-@keyframes whale-hop {
+@keyframes mascot-hop {
   0%, 100% { transform: translateY(0) scale(1, 1); }
   15% { transform: translateY(0) scale(1.1, 0.88); }
   35% { transform: translateY(-20px) scale(0.95, 1.08); }
@@ -731,14 +739,14 @@ textarea:focus-visible {
   85% { transform: translateY(0) scale(1.04, 0.96); }
 }
 
-@keyframes whale-sway {
+@keyframes mascot-sway {
   0%, 100% { transform: translateX(0) rotate(0); }
   25% { transform: translateX(-16px) rotate(-12deg); }
   50% { transform: translateX(0) rotate(0); }
   75% { transform: translateX(16px) rotate(12deg); }
 }
 
-@keyframes whale-wiggle {
+@keyframes mascot-wiggle {
   0%, 100% { transform: rotate(0); }
   20% { transform: rotate(-16deg) scale(1.08); }
   40% { transform: rotate(14deg) scale(1.08); }
