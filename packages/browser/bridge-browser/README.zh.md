@@ -23,7 +23,7 @@ dsh 的**浏览器操作桥**：在宿主 webserver 上挂载一个 **token 认�
 
 ### Desktop 端口发现
 
-官方 DSH Desktop 使用 `--port 0` 启动 Web 服务，重启后桥端口可能变化。桥插件在 `http://127.0.0.1:43189/ext/bridge-config` 发布实际的 WebSocket 地址。将扩展的桥地址留空并保存即可启用自动发现；连接连续失败后，扩展会重新发现当前地址。手填地址仍保持固定。
+官方 DSH Desktop 使用 `--port 0` 启动 Web 服务，重启后桥端口可能变化。桥插件在 `http://127.0.0.1:43189/ext/bridge-config` 发布实际的 WebSocket 地址。在扩展设置中选择 **宿主 → DSH（自动发现 43189）** 并保存即可启用自动发现；开启 auto-connect 后，连接连续失败会重新发现当前地址。手填地址仍保持固定。
 
 发现监听器只提供 `GET`/`HEAD /ext/bridge-config`，不返回 token，并随插件卸载关闭。WebSocket 认证和浏览器审批仍然生效。如果其他进程占用 `discoveryPort`，插件会告警并继续启动；可手填实际桥地址，或释放该端口。发现监听器不提供多个 Host 的选择界面。
 

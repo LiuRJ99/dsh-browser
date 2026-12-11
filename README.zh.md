@@ -12,9 +12,9 @@
 
 ## DSH 0.2.0-rc.2 候选适配
 
-当前源码版本为 `0.1.18-dev.1`，配套 bridge 为 `0.0.17-dev.1`。Host 兼容范围为 `>=0.2.0-rc.2`。bridge 与扩展须使用同一 release 的配套物料。
+当前源码版本为 `0.1.19-dev.1`，配套 bridge 为 `0.0.19-dev.1`。Host 兼容范围为 `>=0.2.0-rc.2`。bridge 与扩展须使用同一 release 的配套物料。
 
-545 项测试、类型检查、Chrome 构建及完整官方 npm Host 烟雾测试通过；覆盖桥发现、token 认证和重启后的会话恢复。
+607 项测试、类型检查及 Chrome/Firefox 构建通过。运行时冒烟测试请在完整官方 npm Host 上运行 `pnpm test:smoke`，覆盖桥发现、token 认证和重启后的会话恢复。
 
 ### 面板滚动修复
 

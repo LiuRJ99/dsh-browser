@@ -22,7 +22,7 @@ Workspace grouping is best-effort. If the composition has no workspace domain, d
 
 ### Desktop port discovery
 
-Official DSH Desktop starts its Web server with `--port 0`, so its bridge port may change after a restart. The bridge publishes the live WebSocket address at `http://127.0.0.1:43189/ext/bridge-config`. Leave the extension's bridge address empty and save to enable auto-discovery; after repeated connection failures it discovers the current address again. Manual addresses remain pinned.
+Official DSH Desktop starts its Web server with `--port 0`, so its bridge port may change after a restart. The bridge publishes the live WebSocket address at `http://127.0.0.1:43189/ext/bridge-config`. Choose **Host → DSH (auto-detect 43189)** in the extension settings and save to enable auto-discovery; when auto-connect is enabled, repeated connection failures trigger discovery again. Manual addresses remain pinned.
 
 The discovery listener only serves `GET`/`HEAD /ext/bridge-config`, returns no token, and closes when the plugin unloads. WebSocket authentication and browser approvals still apply. If another process occupies `discoveryPort`, startup continues with a warning; use a manual bridge address or free that port. The listener does not provide multi-Host selection.
 

@@ -12,9 +12,9 @@ Browser operation remains text-only: pages become structured text with a numbere
 
 ## DSH 0.2.0-rc.2 candidate adaptation
 
-Current source version is `0.1.18-dev.1` with bridge `0.0.17-dev.1`. Host compatibility is `>=0.2.0-rc.2`. Use the matching bridge and extension assets from this release.
+Current source version is `0.1.19-dev.1` with bridge `0.0.19-dev.1`. Host compatibility is `>=0.2.0-rc.2`. Use the matching bridge and extension assets from this release.
 
-545 tests, type checks, Chrome build, and a smoke test against the complete official npm Host passed. The smoke test covers discovery, token authentication and session recovery after restart.
+607 tests, type checks, and Chrome/Firefox builds passed. Run `pnpm test:smoke` against a complete official npm Host for runtime smoke coverage of discovery, token authentication and session recovery after restart.
 
 ### Panel scrolling update
 
